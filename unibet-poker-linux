@@ -16,13 +16,15 @@ import tempfile
 import urllib.parse
 import urllib.request
 
-VERSION = "0.1.1"
+VERSION = "0.1.2"
 CLIENT = "https://cf-fr-cdn.relaxg.com/kenobi/clients/unibetfr/win/UnibetPoker.exe"
 WINE_NAME = "wine-11.0-amd64-wow64"
 WINE = f"https://github.com/Kron4ek/Wine-Builds/releases/download/11.0/{WINE_NAME}.tar.xz"
 WINE_SHA = "39574efa1132c3ca0d5c77dd2eddbe4a49cca0d6cc2c290ff4924493a1c40314"
 EXE = "Unibet Poker.exe"
-CLIENT_SHA = "e783bfdd9d913e3af0210c1ed4a329f657653a501ea315c9be9c963e244b1d47"
+# SHA-256 fingerprint of the Relax Gaming Authenticode signing certificate.
+CLIENT_SIGNER = "c0c79696fd7e3231650a786bf6e85b05688f010ecb706f49554000ef20cb5611"
+SYSTEM_CA = "/etc/ssl/certs/ca-certificates.crt"
 DXVK_NAME = "dxvk-3.2.1"
 DXVK_URL = "https://github.com/doitsujin/dxvk/releases/download/v3.2.1/dxvk-3.2.1.tar.gz"
 DXVK_SHA = "18798917339c189a6b310f7f72a52fb85bbffc3b2c947b7934b5d271e522405c"
@@ -197,30 +199,75 @@ def client_running(root):
     return False
 
 
-def install_client(root, wine, env):
+def verify_client(asset):
+    verifier = shutil.which("osslsigncode")
+    if verifier is None:
+        raise LauncherError("Vérification de la signature indisponible : installez le paquet osslsigncode.")
+    result = subprocess.run(
+        [verifier, "verify", "-CAfile", SYSTEM_CA, "-TSA-CAfile", SYSTEM_CA,
+         "-require-leaf-hash", "sha256:" + CLIENT_SIGNER, "-in", str(asset)],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90,
+    )
+    if result.returncode:
+        print(result.stdout.decode(errors="replace"), file=sys.stderr)
+        raise LauncherError("La signature de l’installateur Unibet n’a pas pu être vérifiée. Le client existant n’a pas été modifié.")
+
+
+def install_client(root, wine, env, update=False):
     with tempfile.TemporaryDirectory(prefix="setup-", dir=root) as tmp:
-        asset = Path(tmp) / "UnibetPoker.exe"
+        stage = Path(tmp)
+        asset = stage / "UnibetPoker.exe"
         inform("Téléchargement de l’installateur officiel Unibet Poker…")
-        download(CLIENT, asset, {"cf-fr-cdn.relaxg.com"}, 320 * MIB, CLIENT_SHA)
+        download(CLIENT, asset, {"cf-fr-cdn.relaxg.com"}, 320 * MIB)
         with asset.open("rb") as f:
             if f.read(2) != b"MZ":
                 raise LauncherError("L’installateur Windows n’est pas valide.")
+        verify_client(asset)
+        folder = installed_client(root).parent
+        backup = None
+        if update and folder.is_dir():
+            # Only snapshot the application directory, not the Wine profile.
+            backup = root / ".client-recovery"
+            if backup.exists():
+                raise LauncherError("Une sauvegarde de récupération existe déjà. Consultez le journal local avant de réessayer.")
+            copy = stage / "backup"
+            shutil.copytree(folder, copy, symlinks=True)
+            copy.rename(backup)
         inform("Installation dans le profil Wine dédié…")
-        with (root / "setup.log").open("w") as log:
-            result = subprocess.run(
-                [str(wine), str(asset), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
-                 "/NOCANCEL", r"/DIR=C:\UnibetPoker", "/TASKS=", r"/LOG=C:\unibet-setup.log"],
-                env=env, cwd=tmp, stdout=log, stderr=subprocess.STDOUT, timeout=300
-            )
-        if result.returncode or not installed_client(root).is_file():
-            raise LauncherError("Installation Unibet incomplète. Consultez le journal local.")
+        try:
+            with (root / "setup.log").open("w") as log:
+                result = subprocess.run(
+                    [str(wine), str(asset), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
+                     "/NOCANCEL", r"/DIR=C:\UnibetPoker", "/TASKS=", r"/LOG=C:\unibet-setup.log"],
+                    env=env, cwd=tmp, stdout=log, stderr=subprocess.STDOUT, timeout=300
+                )
+            if result.returncode or not installed_client(root).is_file():
+                raise LauncherError("Installation Unibet incomplète. Consultez le journal local.")
+        except (OSError, LauncherError):
+            if backup is not None:
+                if folder.exists():
+                    folder.rename(stage / "failed-client")
+                backup.rename(folder)
+            raise
+        except subprocess.TimeoutExpired as exc:
+            # Do not move files while an installer subprocess may still use them.
+            raise LauncherError("L’installateur ne répond pas. Fermez-le avant de réessayer. La copie de récupération est conservée.") from exc
+        else:
+            if backup is not None:
+                # Preserve the DXVK wrappers the launcher selected before the update.
+                if (backup / "dxvk-enabled").is_file() and all((backup / name).is_file() for name in DXVK_DLLS):
+                    for name in (*DXVK_DLLS, "dxvk-enabled"):
+                        shutil.copy2(backup / name, folder / name)
+                shutil.rmtree(backup)
         (root / "client-ready").touch()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", action="version", version=VERSION)
-    parser.add_argument("--prepare", action="store_true", help="Préparer sans lancer le client.")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--prepare", action="store_true", help="Préparer sans lancer le client.")
+    modes.add_argument("--update-client", action="store_true", help="Retélécharger et réinstaller le client officiel.")
     parser.add_argument("--software", action="store_true", help="Utiliser le rendu logiciel à la place de DXVK.")
     args = parser.parse_args()
     gui = bool(shutil.which("zenity") and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) and not args.prepare)
@@ -235,19 +282,29 @@ def main():
             except BlockingIOError as exc:
                 raise LauncherError("Unibet Poker est déjà ouvert ou en cours d’installation.") from exc
             ready = (root / "client-ready").is_file() and installed_client(root).is_file()
-            if ready and client_running(root):
+            if client_running(root):
+                if args.update_client:
+                    raise LauncherError("Fermez Unibet Poker avant de retélécharger le client.")
                 inform("Unibet Poker est déjà ouvert. Aucune deuxième instance lancée.")
                 return 0
             needs_dxvk = not args.software and not (installed_client(root).parent / "dxvk-enabled").is_file()
-            if (not ready or needs_dxvk) and not args.prepare:
+            if args.update_client:
+                if not gui:
+                    raise LauncherError("Utilisez « Retélécharger le client Unibet » depuis le menu des applications.")
+                if dialog("--question", "Retélécharger et réinstaller le client officiel Unibet dans le profil actuel ?",
+                          "--ok-label=Retélécharger", "--cancel-label=Annuler") != 0:
+                    return 0
+            elif (not ready or needs_dxvk) and not args.prepare:
                 if not gui:
                     raise LauncherError("Utilisez le menu des applications ou --prepare pour autoriser le téléchargement.")
                 if dialog("--question", "Télécharger les composants nécessaires (client officiel Unibet, Wine ou DXVK) dans un profil séparé ?",
                           "--ok-label=Télécharger Unibet", "--cancel-label=Annuler") != 0:
                     return 0
-            with progress(gui and (not ready or needs_dxvk)):
+            with progress(gui and (args.update_client or not ready or needs_dxvk)):
                 wine = ensure_wine(root)
                 env = wine_environment(root, wine)
+                if args.update_client:
+                    install_client(root, wine, env, update=True)
                 graphics = ["--disable-gpu", "--disable-gpu-compositing",
                             "--disable-direct-composition", "--disable-d3d11"]
                 if not args.software:
@@ -255,10 +312,10 @@ def main():
                     graphics = []
                 else:
                     env["WINEDLLOVERRIDES"] += ";d3d11,dxgi=b"
-                if not ready:
+                if not ready and not args.update_client:
                     install_client(root, wine, env)
                 install_client_icon(root)
-            if args.prepare:
+            if args.prepare or args.update_client:
                 return 0
             if client_running(root):
                 inform("Unibet Poker est déjà ouvert. Aucune deuxième instance lancée.")

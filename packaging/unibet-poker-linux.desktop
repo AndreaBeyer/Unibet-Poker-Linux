@@ -8,3 +8,9 @@ StartupWMClass=unibet poker.exe
 Terminal=false
 Categories=Game;
 StartupNotify=true
+Actions=UpdateClient;
+
+[Desktop Action UpdateClient]
+Name=Retélécharger le client Unibet
+Name[en]=Redownload the Unibet client
+Exec=unibet-poker-linux --update-client

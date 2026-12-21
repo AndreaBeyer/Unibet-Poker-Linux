@@ -1,10 +1,10 @@
 Package: unibet-poker-linux
-Version: 0.1.1
+Version: 0.1.2
 Section: games
 Priority: optional
 Architecture: amd64
 Maintainer: Unibet Poker Linux contributors
-Depends: python3 (>= 3.12), python3-pil, libvulkan1, zenity, ca-certificates, libx11-6, libxext6, libxrandr2, libxi6, libxcursor1, libxinerama1, libxrender1, libxfixes3, libxcomposite1, libfontconfig1, libfreetype6, libgl1, libgl1-mesa-dri, libasound2t64, libpulse0, libgnutls30t64
+Depends: python3 (>= 3.12), python3-pil, libvulkan1, zenity, ca-certificates, osslsigncode, libx11-6, libxext6, libxrandr2, libxi6, libxcursor1, libxinerama1, libxrender1, libxfixes3, libxcomposite1, libfontconfig1, libfreetype6, libgl1, libgl1-mesa-dri, libasound2t64, libpulse0, libgnutls30t64
 Description: Unofficial Linux launcher for Unibet Poker France
  Downloads the official Windows installer and a dedicated Wine runtime.
  Neither Unibet nor Wine is included in this Debian package.
