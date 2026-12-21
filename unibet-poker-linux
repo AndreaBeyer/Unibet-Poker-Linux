@@ -1,0 +1,282 @@
+#!/usr/bin/python3
+"""Unofficial Linux launcher. Downloads only after an affirmative user action."""
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.parse
+import urllib.request
+
+VERSION = "0.1.0"
+CLIENT = "https://cf-fr-cdn.relaxg.com/kenobi/clients/unibetfr/win/UnibetPoker.exe"
+WINE_NAME = "wine-11.0-amd64-wow64"
+WINE = f"https://github.com/Kron4ek/Wine-Builds/releases/download/11.0/{WINE_NAME}.tar.xz"
+WINE_SHA = "39574efa1132c3ca0d5c77dd2eddbe4a49cca0d6cc2c290ff4924493a1c40314"
+EXE = "Unibet Poker.exe"
+CLIENT_SHA = "e783bfdd9d913e3af0210c1ed4a329f657653a501ea315c9be9c963e244b1d47"
+DXVK_NAME = "dxvk-3.2.1"
+DXVK_URL = "https://github.com/doitsujin/dxvk/releases/download/v3.2.1/dxvk-3.2.1.tar.gz"
+DXVK_SHA = "18798917339c189a6b310f7f72a52fb85bbffc3b2c947b7934b5d271e522405c"
+DXVK_DLLS = ("d3d11.dll", "dxgi.dll")
+MIB = 1024 * 1024
+TITLE = "Unibet Poker · Lanceur Linux non officiel"
+
+
+class LauncherError(Exception):
+    pass
+
+
+def data_root():
+    location = os.environ.get("XDG_DATA_HOME", "")
+    base = Path(location) if location and Path(location).is_absolute() else Path.home() / ".local/share"
+    return base / "unibet-poker-linux"
+
+
+class HTTPSHosts(urllib.request.HTTPRedirectHandler):
+    def __init__(self, hosts):
+        self.hosts = hosts
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        u = urllib.parse.urlsplit(newurl)
+        if u.scheme != "https" or u.hostname not in self.hosts or u.username or u.password or u.port not in (443, None):
+            raise LauncherError("Redirection de téléchargement non autorisée.")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def download(url, output, hosts, limit, sha=None):
+    if urllib.parse.urlsplit(url).hostname not in hosts or not url.startswith("https://"):
+        raise LauncherError("Source de téléchargement non autorisée.")
+    opener = urllib.request.build_opener(HTTPSHosts(hosts))
+    req = urllib.request.Request(url, headers={"User-Agent": "unibet-poker-linux-launcher/" + VERSION})
+    count = 0
+    digest = hashlib.sha256()
+    with opener.open(req, timeout=35) as response, output.open("xb") as file:
+        while block := response.read(MIB):
+            count += len(block)
+            if count > limit:
+                raise LauncherError("Le téléchargement dépasse la taille maximale.")
+            file.write(block)
+            digest.update(block)
+    if not count or (sha and digest.hexdigest() != sha):
+        raise LauncherError("Téléchargement vide ou empreinte du téléchargement inattendue.")
+
+
+def inform(message):
+    print(message, flush=True)
+
+
+def ensure_wine(root):
+    runtime = root / WINE_NAME
+    wine = runtime / "bin/wine"
+    if not wine.is_file():
+        with tempfile.TemporaryDirectory(prefix="wine-", dir=root) as tmp:
+            stage = Path(tmp)
+            asset = stage / "wine.tar.xz"
+            inform("Téléchargement de Wine…")
+            download(WINE, asset, {"github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"}, 180 * MIB, WINE_SHA)
+            unpack = stage / "unpacked"
+            unpack.mkdir()
+            with tarfile.open(asset, "r:xz") as archive:
+                archive.extractall(unpack, filter="data")
+            payload = unpack / WINE_NAME
+            if not (payload / "bin/wine").is_file() or not (payload / "bin/wineserver").is_file():
+                raise LauncherError("Le paquet Wine ne contient pas les fichiers attendus.")
+            payload.rename(runtime)
+    return wine
+
+
+def dialog(kind, message, *extra):
+    return subprocess.run(["zenity", kind, "--title", TITLE, "--width", "490",
+                           "--no-markup", "--text", message, *extra], check=False).returncode
+
+
+@contextlib.contextmanager
+def progress(enabled):
+    process = None
+    if enabled:
+        process = subprocess.Popen(
+            ["zenity", "--progress", "--title", TITLE, "--width", "490",
+             "--text", "Préparation de Unibet Poker et de Wine. Cela peut prendre quelques minutes.",
+             "--pulsate", "--no-cancel", "--auto-close"], stdin=subprocess.PIPE, text=True
+        )
+    try:
+        yield
+    finally:
+        if process and process.stdin:
+            try:
+                process.stdin.write("100\n")
+                process.stdin.close()
+                process.wait(timeout=3)
+            except (OSError, subprocess.TimeoutExpired):
+                with contextlib.suppress(ProcessLookupError):
+                    process.terminate()
+
+
+def wine_environment(root, wine):
+    env = {key: value for key, value in os.environ.items() if not key.startswith("WINE")}
+    env.update(WINEPREFIX=str(root / "wine-prefix"), WINESERVER=str(wine.with_name("wineserver")),
+               WINEDEBUG="-all", WINEDLLOVERRIDES="mscoree,mshtml=")
+    return env
+
+
+def installed_client(root):
+    return root / "wine-prefix" / "drive_c" / "UnibetPoker" / EXE
+
+
+def configure_dxvk(root, env):
+    folder = installed_client(root).parent
+    files = [folder / name for name in DXVK_DLLS]
+    marker = folder / "dxvk-enabled"
+    if not (marker.is_file() and all(path.is_file() for path in files)):
+        with tempfile.TemporaryDirectory(prefix="dxvk-", dir=root) as tmp:
+            archive = Path(tmp) / "dxvk.tar.gz"
+            inform("Téléchargement de DXVK…")
+            download(DXVK_URL, archive, {"github.com", "release-assets.githubusercontent.com",
+                                        "objects.githubusercontent.com"}, 64 * MIB, DXVK_SHA)
+            folder.mkdir(parents=True, exist_ok=True)
+            with tarfile.open(archive, "r:gz") as tar:
+                for path in files:
+                    member = tar.getmember(f"{DXVK_NAME}/x64/{path.name}")
+                    if not member.isfile() or not (0 < member.size <= 32 * MIB):
+                        raise LauncherError("Bibliothèque DXVK invalide.")
+                    with tar.extractfile(member) as source, (Path(tmp) / path.name).open("wb") as target:
+                        shutil.copyfileobj(source, target, MIB)
+                for path in files:
+                    (Path(tmp) / path.name).replace(path)
+            marker.touch()
+    env["WINEDLLOVERRIDES"] += ";d3d11,dxgi=n,b"
+    env["DXVK_LOG_LEVEL"] = "warn"
+
+
+def install_client_icon(root):
+    from PIL import Image, UnidentifiedImageError
+
+    source = installed_client(root).with_name("icon.ico")
+    target = root.parent / "icons/hicolor/256x256/apps/unibet-poker-linux.png"
+    if not source.is_file() or source.stat().st_size > 2 * MIB or target.is_file():
+        return
+    try:
+        with Image.open(source, formats=["ICO"]) as icon:
+            bitmap = icon.convert("RGBA")
+            bitmap.thumbnail((256, 256))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".png", delete=False) as out:
+            temporary = Path(out.name)
+            try:
+                bitmap.save(out, format="PNG")
+                temporary.replace(target)
+            finally:
+                temporary.unlink(missing_ok=True)
+    except (OSError, ValueError, UnidentifiedImageError) as exc:
+        print(f"Icône locale non importée : {exc}", file=sys.stderr)
+
+
+def client_running(root):
+    prefix = os.fsencode(root / "wine-prefix")
+    for process in Path("/proc").iterdir():
+        if not process.name.isdecimal():
+            continue
+        try:
+            executable = (process / "cmdline").read_bytes().split(b"\0", 1)[0].lower()
+            if not executable.endswith(b"unibet poker.exe"):
+                continue
+            env = (process / "environ").read_bytes().split(b"\0")
+            if b"WINEPREFIX=" + prefix in env or b"WINEPREFIX=" + prefix + b"/" in env:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def install_client(root, wine, env):
+    with tempfile.TemporaryDirectory(prefix="setup-", dir=root) as tmp:
+        asset = Path(tmp) / "UnibetPoker.exe"
+        inform("Téléchargement de l’installateur officiel Unibet Poker…")
+        download(CLIENT, asset, {"cf-fr-cdn.relaxg.com"}, 320 * MIB, CLIENT_SHA)
+        with asset.open("rb") as f:
+            if f.read(2) != b"MZ":
+                raise LauncherError("L’installateur Windows n’est pas valide.")
+        inform("Installation dans le profil Wine dédié…")
+        with (root / "setup.log").open("w") as log:
+            result = subprocess.run(
+                [str(wine), str(asset), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
+                 "/NOCANCEL", r"/DIR=C:\UnibetPoker", "/TASKS=", r"/LOG=C:\unibet-setup.log"],
+                env=env, cwd=tmp, stdout=log, stderr=subprocess.STDOUT, timeout=300
+            )
+        if result.returncode or not installed_client(root).is_file():
+            raise LauncherError("Installation Unibet incomplète. Consultez le journal local.")
+        (root / "client-ready").touch()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", action="version", version=VERSION)
+    parser.add_argument("--prepare", action="store_true", help="Préparer sans lancer le client.")
+    parser.add_argument("--software", action="store_true", help="Utiliser le rendu logiciel à la place de DXVK.")
+    args = parser.parse_args()
+    gui = bool(shutil.which("zenity") and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) and not args.prepare)
+    try:
+        if platform.machine() not in ("x86_64", "amd64") or os.geteuid() == 0:
+            raise LauncherError("Lancez en tant qu’utilisateur sur Linux x86-64, sans sudo.")
+        root = data_root()
+        root.mkdir(parents=True, mode=0o700, exist_ok=True)
+        with (root / "lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise LauncherError("Unibet Poker est déjà ouvert ou en cours d’installation.") from exc
+            ready = (root / "client-ready").is_file() and installed_client(root).is_file()
+            if ready and client_running(root):
+                inform("Unibet Poker est déjà ouvert. Aucune deuxième instance lancée.")
+                return 0
+            needs_dxvk = not args.software and not (installed_client(root).parent / "dxvk-enabled").is_file()
+            if (not ready or needs_dxvk) and not args.prepare:
+                if not gui:
+                    raise LauncherError("Utilisez le menu des applications ou --prepare pour autoriser le téléchargement.")
+                if dialog("--question", "Télécharger les composants nécessaires (client officiel Unibet, Wine ou DXVK) dans un profil séparé ?",
+                          "--ok-label=Télécharger Unibet", "--cancel-label=Annuler") != 0:
+                    return 0
+            with progress(gui and (not ready or needs_dxvk)):
+                wine = ensure_wine(root)
+                env = wine_environment(root, wine)
+                graphics = ["--disable-gpu", "--disable-gpu-compositing",
+                            "--disable-direct-composition", "--disable-d3d11"]
+                if not args.software:
+                    configure_dxvk(root, env)
+                    graphics = []
+                else:
+                    env["WINEDLLOVERRIDES"] += ";d3d11,dxgi=b"
+                if not ready:
+                    install_client(root, wine, env)
+                install_client_icon(root)
+            if args.prepare:
+                return 0
+            if client_running(root):
+                inform("Unibet Poker est déjà ouvert. Aucune deuxième instance lancée.")
+                return 0
+            client = installed_client(root)
+            output = root / "launch.log"
+            with output.open("w") as log:
+                result = subprocess.run([str(wine), str(client), *graphics], cwd=client.parent, env=env,
+                                        stdout=log, stderr=subprocess.STDOUT)
+            if result.returncode:
+                raise LauncherError(f"Unibet Poker s’est fermé (code {result.returncode}). Journal : {output}")
+            return 0
+    except (OSError, ValueError, LauncherError, tarfile.TarError, subprocess.SubprocessError) as exc:
+        print(exc, file=sys.stderr)
+        if gui:
+            dialog("--error", str(exc))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Unibet Poker (Linux)
+Comment=Lanceur Linux non officiel pour le client Windows d’Unibet France
+Exec=unibet-poker-linux
+Icon=unibet-poker-linux
+Terminal=false
+Categories=Game;
+StartupNotify=true
