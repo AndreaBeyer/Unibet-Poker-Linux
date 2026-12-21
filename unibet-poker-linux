@@ -16,7 +16,7 @@ import tempfile
 import urllib.parse
 import urllib.request
 
-VERSION = "0.1.2"
+VERSION = "0.1.3"
 CLIENT = "https://cf-fr-cdn.relaxg.com/kenobi/clients/unibetfr/win/UnibetPoker.exe"
 WINE_NAME = "wine-11.0-amd64-wow64"
 WINE = f"https://github.com/Kron4ek/Wine-Builds/releases/download/11.0/{WINE_NAME}.tar.xz"
@@ -128,6 +128,48 @@ def wine_environment(root, wine):
     env.update(WINEPREFIX=str(root / "wine-prefix"), WINESERVER=str(wine.with_name("wineserver")),
                WINEDEBUG="-all", WINEDLLOVERRIDES="mscoree,mshtml=")
     return env
+
+
+def stop_private_wine(env):
+    """Stop only Unibet's bundled Wine server for its dedicated prefix."""
+    if not Path(env["WINEPREFIX"]).is_dir():
+        return
+    server = env["WINESERVER"]
+    try:
+        # Wine can return 1 to -k if there was no server left to signal.
+        stopped = subprocess.run([server, "-k"], env=env, stdin=subprocess.DEVNULL,
+                                 capture_output=True, timeout=5)
+        if stopped.returncode not in (0, 1):
+            raise LauncherError(f"Impossible d’arrêter le serveur Wine d’Unibet (code {stopped.returncode}).")
+        waited = subprocess.run([server, "-w"], env=env, stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=5)
+        if waited.returncode:
+            raise LauncherError(f"L’arrêt du serveur Wine d’Unibet n’a pas été confirmé (code {waited.returncode}).")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise LauncherError("Impossible de fermer la session Wine d’Unibet.") from exc
+
+
+def recover_private_wine(root, marker, env):
+    if marker.is_file():
+        if client_running(root):
+            raise LauncherError("Unibet Poker est déjà ouvert. La session active est conservée.")
+        stop_private_wine(env)
+        marker.unlink()
+
+
+@contextlib.contextmanager
+def private_wine_session(root, marker, env):
+    # The launcher lock stays held during start and cleanup. The marker is
+    # kept on a hard interruption or failed cleanup so the next start can retry.
+    marker.touch()
+    try:
+        yield
+    finally:
+        # A client started by the updater or left running after an interrupted
+        # wait must not be stopped just because the original process exited.
+        if not client_running(root):
+            stop_private_wine(env)
+            marker.unlink(missing_ok=True)
 
 
 def installed_client(root):
@@ -303,6 +345,8 @@ def main():
             with progress(gui and (args.update_client or not ready or needs_dxvk)):
                 wine = ensure_wine(root)
                 env = wine_environment(root, wine)
+                marker = root / "wine-active"
+                recover_private_wine(root, marker, env)
                 if args.update_client:
                     install_client(root, wine, env, update=True)
                 graphics = ["--disable-gpu", "--disable-gpu-compositing",
@@ -322,11 +366,14 @@ def main():
                 return 0
             client = installed_client(root)
             output = root / "launch.log"
-            with output.open("w") as log:
-                result = subprocess.run([str(wine), str(client), *graphics], cwd=client.parent, env=env,
-                                        stdout=log, stderr=subprocess.STDOUT)
-            if result.returncode:
-                raise LauncherError(f"Unibet Poker s’est fermé (code {result.returncode}). Journal : {output}")
+            with private_wine_session(root, marker, env), output.open("w") as log:
+                # Avoid subprocess.run's unbounded wait for a SIGKILL'd client
+                # on Python exceptions; the outer context cleans the prefix.
+                process = subprocess.Popen([str(wine), str(client), *graphics], cwd=client.parent, env=env,
+                                           stdout=log, stderr=subprocess.STDOUT)
+                code = process.wait()
+                if code:
+                    raise LauncherError(f"Unibet Poker s’est fermé (code {code}). Journal : {output}")
             return 0
     except (OSError, ValueError, LauncherError, tarfile.TarError, subprocess.SubprocessError) as exc:
         print(exc, file=sys.stderr)

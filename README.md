@@ -10,6 +10,10 @@ Debian 13 (x86-64) was used for testing. The package targets recent Debian- and 
 
 Data and logs live in the per-user `unibet-poker-linux` data folder (normally `~/.local/share/unibet-poker-linux`).
 
+If Unibet Poker crashes, reopen it from the same launcher. The launcher stops the dedicated Wine session when the client exits and retries any interrupted cleanup at the next start, without stopping Betclic or other Wine profiles.
+
+Si Unibet Poker plante, relance-le depuis la même icône. Le lanceur ferme sa session Wine dédiée à la sortie du client et reprend le nettoyage au prochain démarrage si celui-ci a été interrompu, sans arrêter Betclic ni les autres profils Wine.
+
 ## Client update or repair / Mise à jour ou réparation
 
 If an update fails or the client stops launching after an update, close Unibet Poker, then right-click its launcher icon in the dock or app menu and select **Redownload the Unibet client**. Confirm to reinstall from the official source into the existing Wine profile. The launcher checks the Relax Gaming signature before starting the installer. If the signer certificate changes, a launcher update is required.
