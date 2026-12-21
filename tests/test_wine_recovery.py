@@ -82,11 +82,31 @@ esac
                          ["-k", "-w", "launch", "-k", "-w"])
         self.assertFalse(self.marker.exists())
 
-    def test_keeps_marker_if_cleanup_fails(self):
-        self.assertEqual(self.invoke(FAIL_STOP="1").returncode, 1)
+    def test_normal_exit_defers_failed_cleanup_without_showing_an_error(self):
+        closed = self.invoke(FAIL_STOP="1")
+        self.assertEqual(closed.returncode, 0, closed.stderr)
+        self.assertEqual(closed.stderr, "")
         self.assertTrue(self.marker.exists())
+        self.assertIn("Nettoyage Wine reporté", (self.root / "launch.log").read_text())
+        self.assertTrue((self.other / "server-running").exists())
         self.assertEqual(self.invoke().returncode, 0)
         self.assertFalse(self.marker.exists())
+
+    def test_cleanup_failure_does_not_mask_a_crash(self):
+        crashed = self.invoke(EXIT_STATUS="139", FAIL_STOP="1")
+        self.assertEqual(crashed.returncode, 1)
+        self.assertIn("code 139", crashed.stderr)
+        self.assertTrue(self.marker.exists())
+
+    def test_failed_startup_recovery_does_not_launch_the_client(self):
+        self.marker.touch()
+        (self.prefix / "server-running").touch()
+        blocked = self.invoke(FAIL_STOP="1")
+        self.assertEqual(blocked.returncode, 1)
+        self.assertIn("Impossible d’arrêter le serveur Wine", blocked.stderr)
+        self.assertEqual(self.trace.read_text().splitlines(), ["-k"])
+        self.assertTrue(self.marker.exists())
+        self.assertTrue((self.other / "server-running").exists())
 
     def test_does_not_clean_session_owned_by_another_launcher(self):
         self.marker.touch()
