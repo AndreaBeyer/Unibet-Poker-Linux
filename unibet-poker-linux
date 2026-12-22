@@ -4,19 +4,22 @@ import argparse
 import contextlib
 import fcntl
 import hashlib
+import http.client
 import os
 from pathlib import Path
 import platform
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 
-VERSION = "0.1.4"
+VERSION = "0.1.5"
 CLIENT = "https://cf-fr-cdn.relaxg.com/kenobi/clients/unibetfr/win/UnibetPoker.exe"
 WINE_NAME = "wine-11.0-amd64-wow64"
 WINE = f"https://github.com/Kron4ek/Wine-Builds/releases/download/11.0/{WINE_NAME}.tar.xz"
@@ -70,6 +73,158 @@ def download(url, output, hosts, limit, sha=None):
             digest.update(block)
     if not count or (sha and digest.hexdigest() != sha):
         raise LauncherError("Téléchargement vide ou empreinte du téléchargement inattendue.")
+
+
+def pe_version(read_at):
+    """Read the actual PE RT_VERSION resource, rather than arbitrary strings."""
+    def need(condition):
+        if not condition:
+            raise LauncherError("Ressource de version Windows invalide.")
+
+    def u16(data, offset):
+        need(0 <= offset <= len(data) - 2)
+        return struct.unpack_from("<H", data, offset)[0]
+
+    def u32(data, offset):
+        need(0 <= offset <= len(data) - 4)
+        return struct.unpack_from("<I", data, offset)[0]
+
+    header = read_at(0, 4096)
+    need(header[:2] == b"MZ")
+    pe = u32(header, 60)
+    need(64 <= pe < len(header) - 24 and header[pe:pe+4] == b"PE\0\0")
+    count, opt = u16(header, pe+6), u16(header, pe+20)
+    need(0 < count <= 96 and pe+24+opt+40*count <= len(header))
+    magic = u16(header, pe+24)
+    directories = {0x10b: 96, 0x20b: 112}
+    need(magic in directories and opt >= directories[magic]+24)
+    rva = u32(header, pe+24+directories[magic]+16)
+    resource_size = u32(header, pe+24+directories[magic]+20)
+    need(0 < resource_size <= 2*MIB and rva > 0)
+    for i in range(count):
+        off = pe+24+opt+40*i
+        virtual, raw_size, raw_at = (u32(header, off+j) for j in (12,16,20))
+        delta = rva-virtual
+        if 0 <= delta < raw_size and resource_size <= raw_size-delta:
+            resource = read_at(raw_at+delta, resource_size)
+            break
+    else:
+        raise LauncherError("Section de ressources Windows introuvable.")
+
+    def entries(offset):
+        n = u16(resource, offset+12) + u16(resource, offset+14)
+        need(n <= 256 and offset+16+8*n <= len(resource))
+        return [(u32(resource, offset+16+8*i), u32(resource, offset+20+8*i))
+                for i in range(n)]
+
+    version_dirs = [target for name, target in entries(0) if name == 16]
+    need(len(version_dirs) == 1 and version_dirs[0] & 0x80000000)
+    versions = set()
+
+    def block(data, pos, limit):
+        need(pos+6 <= limit)
+        length, value_len, kind = struct.unpack_from("<HHH", data, pos)
+        end = pos+length
+        need(length >= 6 and end <= limit and kind in (0,1))
+        key_end = pos+6
+        while key_end+2 <= end and data[key_end:key_end+2] != b"\0\0":
+            key_end += 2
+        need(key_end+2 <= end)
+        key = data[pos+6:key_end].decode("utf-16le")
+        value_start = (key_end+2+3)&~3
+        value_end = value_start + value_len*(2 if kind == 1 else 1)
+        need(value_end <= end)
+        return key, data[value_start:value_end], (value_end+3)&~3, end, kind
+
+    def children(data, start, end):
+        while start+6 <= end:
+            if not u16(data, start):
+                break
+            child = block(data, start, end)
+            yield child
+            start = (child[3]+3)&~3
+
+    for _, names in entries(version_dirs[0]&0x7fffffff):
+        need(names & 0x80000000)
+        for _, leaf in entries(names&0x7fffffff):
+            need(not leaf & 0x80000000)
+            data_rva, size = u32(resource, leaf), u32(resource, leaf+4)
+            off = data_rva-rva
+            need(0 <= off and 0 < size <= 128*1024 and off+size <= len(resource))
+            data = resource[off:off+size]
+            key, _, start, end, _ = block(data, 0, len(data))
+            need(key == "VS_VERSION_INFO")
+            for key, _, start, end, _ in children(data, start, end):
+                if key != "StringFileInfo":
+                    continue
+                for _, _, start, end, _ in children(data, start, end):
+                    values = {k: v.decode("utf-16le").strip("\0 ")
+                              for k,v,_,_,kind in children(data, start, end) if kind == 1}
+                    raw = values.get("ProductVersion", "")
+                    if values.get("ProductName") == "Unibet Poker":
+                        need(re.fullmatch(r"[0-9]{1,5}(?:\.[0-9]{1,5}){2,3}", raw))
+                        parts = tuple(map(int, raw.split(".")))
+                        need(all(part <= 65535 for part in parts))
+                        # Compare the shared three-component ProductVersion.
+                        # FileVersion has a fourth build number only on the client.
+                        versions.add(parts[:3])
+    need(len(versions) == 1)
+    return versions.pop()
+
+
+def local_client_version(client):
+    with client.open("rb") as file:
+        def read_at(start, length):
+            file.seek(start)
+            data = file.read(length)
+            if len(data) != length:
+                raise LauncherError("Exécutable local incomplet.")
+            return data
+        return pe_version(read_at)
+
+
+def remote_client_version():
+    opener = urllib.request.build_opener(HTTPSHosts({"cf-fr-cdn.relaxg.com"}))
+    etag = total = None
+    budget = 2*MIB+4096
+    deadline = time.monotonic()+6
+
+    def read_at(start, length):
+        nonlocal etag, total, budget
+        remaining = deadline-time.monotonic()
+        if start < 0 or not 0 < length <= budget or remaining <= 0:
+            raise LauncherError("Limite de vérification de version atteinte.")
+        headers = {"User-Agent": "unibet-poker-linux-launcher/"+VERSION,
+                   "Range": f"bytes={start}-{start+length-1}", "Accept-Encoding": "identity"}
+        if etag:
+            headers["If-Match"] = etag
+        with opener.open(urllib.request.Request(CLIENT, headers=headers), timeout=min(3, remaining)) as response:
+            match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("Content-Range", ""))
+            tag = response.headers.get("ETag", "")
+            if response.status != 206 or not match or not re.fullmatch(r'"[^"\r\n]+"', tag):
+                raise LauncherError("Le serveur ne fournit pas de lecture partielle fiable.")
+            first, last, size = map(int, match.groups())
+            if (first != start or last != start+length-1 or not last < size <= 320*MIB
+                    or total not in (None, size) or etag not in (None, tag)
+                    or response.headers.get("Content-Encoding", "identity") != "identity"):
+                raise LauncherError("Installateur distant incohérent.")
+            budget -= length
+            data = response.read(length+1)
+            if len(data) != length:
+                raise LauncherError("Lecture partielle incomplète.")
+            etag, total = tag, size
+            return data
+    return pe_version(read_at)
+
+
+def available_update(client):
+    try:
+        current, latest = local_client_version(client), remote_client_version()
+        if latest > current:
+            return ".".join(map(str,current)), ".".join(map(str,latest))
+    except (OSError, ValueError, LauncherError, struct.error, http.client.HTTPException):
+        pass
+    return None
 
 
 def inform(message):
@@ -342,24 +497,36 @@ def main():
                 inform("Unibet Poker est déjà ouvert. Aucune deuxième instance lancée.")
                 return 0
             needs_dxvk = not args.software and not (installed_client(root).parent / "dxvk-enabled").is_file()
-            if args.update_client:
+            update = args.update_client
+            confirmed_update = False
+            if gui and ready and not update and not args.prepare:
+                versions = available_update(installed_client(root))
+                if versions:
+                    before, after = versions
+                    if dialog("--question", f"Une nouvelle version d’Unibet Poker est disponible.\n\n"
+                              f"Version installée : {before}\nNouvelle version : {after}\n\n"
+                              "Retélécharger le client officiel ?",
+                              "--ok-label=Retélécharger", "--cancel-label=Annuler") != 0:
+                        return 0
+                    update = confirmed_update = True
+            if update and not confirmed_update:
                 if not gui:
                     raise LauncherError("Utilisez « Retélécharger le client Unibet » depuis le menu des applications.")
                 if dialog("--question", "Retélécharger et réinstaller le client officiel Unibet dans le profil actuel ?",
                           "--ok-label=Retélécharger", "--cancel-label=Annuler") != 0:
                     return 0
-            elif (not ready or needs_dxvk) and not args.prepare:
+            elif (not ready or needs_dxvk) and not args.prepare and not confirmed_update:
                 if not gui:
                     raise LauncherError("Utilisez le menu des applications ou --prepare pour autoriser le téléchargement.")
                 if dialog("--question", "Télécharger les composants nécessaires (client officiel Unibet, Wine ou DXVK) dans un profil séparé ?",
                           "--ok-label=Télécharger Unibet", "--cancel-label=Annuler") != 0:
                     return 0
-            with progress(gui and (args.update_client or not ready or needs_dxvk)):
+            with progress(gui and (update or not ready or needs_dxvk)):
                 wine = ensure_wine(root)
                 env = wine_environment(root, wine)
                 marker = root / "wine-active"
                 recover_private_wine(root, marker, env)
-                if args.update_client:
+                if update:
                     install_client(root, wine, env, update=True)
                 graphics = ["--disable-gpu", "--disable-gpu-compositing",
                             "--disable-direct-composition", "--disable-d3d11"]
@@ -368,7 +535,7 @@ def main():
                     graphics = []
                 else:
                     env["WINEDLLOVERRIDES"] += ";d3d11,dxgi=b"
-                if not ready and not args.update_client:
+                if not ready and not update:
                     install_client(root, wine, env)
                 install_client_icon(root)
             if args.prepare or args.update_client:

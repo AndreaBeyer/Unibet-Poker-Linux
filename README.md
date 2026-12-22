@@ -16,6 +16,10 @@ Si Unibet Poker plante, relance-le depuis la même icône. Le lanceur ferme sa s
 
 ## Client update or repair / Mise à jour ou réparation
 
+On normal graphical startup, the launcher compares the three-component ProductVersion of the installed client with the official installer, using only small HTTP range reads. It offers **Retélécharger** or **Annuler** when a newer version is confirmed. No full download without confirmation. An unavailable check does not block launch. Builds that keep the same ProductVersion or have not yet reached the official installer cannot be detected this way.
+
+Au démarrage graphique, le lanceur compare les trois composantes de version du client et de l’installateur officiel en lisant seulement de petites portions du fichier. Si une version plus récente est confirmée, il propose **Retélécharger** ou **Annuler**. Aucun téléchargement complet sans accord ; une vérification indisponible ne bloque pas le lancement. Les correctifs conservant le même ProductVersion ou pas encore publiés dans l’installateur officiel ne peuvent pas être détectés ainsi.
+
 If an update fails or the client stops launching after an update, close Unibet Poker, then right-click its launcher icon in the dock or app menu and select **Redownload the Unibet client**. Confirm to reinstall from the official source into the existing Wine profile. The launcher checks the Relax Gaming signature before starting the installer. If the signer certificate changes, a launcher update is required.
 
 Si une mise à jour échoue ou qu’Unibet ne se lance plus après celle-ci, ferme Unibet Poker, puis fais un clic droit sur son icône dans le dock ou dans le menu des applications et choisis **Retélécharger le client Unibet**. Confirme pour réinstaller le client officiel dans le profil Wine existant. Le lanceur vérifie la signature de Relax Gaming avant l’installation. Si le certificat de signature change, il faut mettre à jour le lanceur.
