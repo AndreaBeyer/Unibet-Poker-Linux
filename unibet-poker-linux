@@ -19,7 +19,7 @@ import time
 import urllib.parse
 import urllib.request
 
-VERSION = "0.1.5"
+VERSION = "0.1.6"
 CLIENT = "https://cf-fr-cdn.relaxg.com/kenobi/clients/unibetfr/win/UnibetPoker.exe"
 WINE_NAME = "wine-11.0-amd64-wow64"
 WINE = f"https://github.com/Kron4ek/Wine-Builds/releases/download/11.0/{WINE_NAME}.tar.xz"
@@ -290,18 +290,33 @@ def stop_private_wine(env):
     if not Path(env["WINEPREFIX"]).is_dir():
         return
     server = env["WINESERVER"]
+    stop_error = None
     try:
-        # Wine can return 1 to -k if there was no server left to signal.
+        # Wine returns 1 for -k when there is no server to signal. A timeout
+        # or other failure may also race with the server exiting on its own.
         stopped = subprocess.run([server, "-k"], env=env, stdin=subprocess.DEVNULL,
-                                 capture_output=True, timeout=5)
+                                 capture_output=True, timeout=5, check=False)
         if stopped.returncode not in (0, 1):
-            raise LauncherError(f"Impossible d’arrêter le serveur Wine d’Unibet (code {stopped.returncode}).")
-        waited = subprocess.run([server, "-w"], env=env, stdin=subprocess.DEVNULL,
-                                capture_output=True, timeout=5)
-        if waited.returncode:
-            raise LauncherError(f"L’arrêt du serveur Wine d’Unibet n’a pas été confirmé (code {waited.returncode}).")
+            stop_error = LauncherError(f"Impossible d’arrêter le serveur Wine d’Unibet (code {stopped.returncode}).")
     except (OSError, subprocess.TimeoutExpired) as exc:
-        raise LauncherError("Impossible de fermer la session Wine d’Unibet.") from exc
+        stop_error = exc
+
+    # The outcome of -w, not -k, determines whether the private session is
+    # actually gone. Give a slow shutdown one additional bounded wait.
+    for attempt in range(2):
+        try:
+            waited = subprocess.run([server, "-w"], env=env, stdin=subprocess.DEVNULL,
+                                    capture_output=True, timeout=5, check=False)
+            if waited.returncode == 0:
+                return
+            if isinstance(stop_error, LauncherError):
+                raise stop_error
+            raise LauncherError(f"L’arrêt du serveur Wine d’Unibet n’a pas été confirmé (code {waited.returncode}).") from stop_error
+        except subprocess.TimeoutExpired as exc:
+            if attempt == 1:
+                raise LauncherError("Impossible de fermer la session Wine d’Unibet.") from exc
+        except OSError as exc:
+            raise LauncherError("Impossible de confirmer la fermeture de Wine d’Unibet.") from exc
 
 
 def recover_private_wine(root, marker, env):

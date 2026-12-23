@@ -1,9 +1,11 @@
 import fcntl
 import os
+import runpy
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 LAUNCHER = Path(__file__).resolve().parents[1] / "unibet-poker-linux"
@@ -104,9 +106,44 @@ esac
         blocked = self.invoke(FAIL_STOP="1")
         self.assertEqual(blocked.returncode, 1)
         self.assertIn("Impossible d’arrêter le serveur Wine", blocked.stderr)
-        self.assertEqual(self.trace.read_text().splitlines(), ["-k"])
+        self.assertEqual(self.trace.read_text().splitlines(), ["-k", "-w"])
         self.assertTrue(self.marker.exists())
         self.assertTrue((self.other / "server-running").exists())
+
+    def test_already_closed_server_is_safe_even_if_stop_fails(self):
+        self.marker.touch()
+        result = self.invoke(FAIL_STOP="1")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(self.trace.read_text().splitlines(),
+                         ["-k", "-w", "launch", "-k", "-w"])
+        self.assertTrue((self.other / "server-running").exists())
+
+    def test_stop_timeout_but_wait_confirms_exit(self):
+        import subprocess
+        env = {"WINEPREFIX": str(self.prefix), "WINESERVER": str(self.bin / "wineserver")}
+        with patch("subprocess.run", side_effect=[
+            subprocess.TimeoutExpired("wineserver -k", 5),
+            subprocess.CompletedProcess([], 0),
+        ]) as run:
+            runpy.run_path(str(LAUNCHER))["stop_private_wine"](env)
+        self.assertEqual([c.args[0][-1] for c in run.call_args_list], ["-k", "-w"])
+
+    def test_slow_wait_is_retried_but_persistent_timeout_fails(self):
+        import subprocess
+        env = {"WINEPREFIX": str(self.prefix), "WINESERVER": str(self.bin / "wineserver")}
+        launcher = runpy.run_path(str(LAUNCHER))
+        timeout = subprocess.TimeoutExpired("wineserver -w", 5)
+        for last in (subprocess.CompletedProcess([], 0), timeout):
+            with self.subTest(last=last), patch("subprocess.run", side_effect=[
+                subprocess.CompletedProcess([], 0), timeout, last,
+            ]) as run:
+                if last is timeout:
+                    with self.assertRaises(launcher["LauncherError"]):
+                        launcher["stop_private_wine"](env)
+                else:
+                    launcher["stop_private_wine"](env)
+                self.assertEqual([c.args[0][-1] for c in run.call_args_list], ["-k", "-w", "-w"])
 
     def test_does_not_clean_session_owned_by_another_launcher(self):
         self.marker.touch()
