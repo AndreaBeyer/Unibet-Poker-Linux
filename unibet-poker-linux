@@ -19,7 +19,7 @@ import time
 import urllib.parse
 import urllib.request
 
-VERSION = "0.1.6"
+VERSION = "0.1.7"
 CLIENT = "https://cf-fr-cdn.relaxg.com/kenobi/clients/unibetfr/win/UnibetPoker.exe"
 WINE_NAME = "wine-11.0-amd64-wow64"
 WINE = f"https://github.com/Kron4ek/Wine-Builds/releases/download/11.0/{WINE_NAME}.tar.xz"
@@ -406,6 +406,105 @@ def install_client_icon(root):
         print(f"Icône locale non importée : {exc}", file=sys.stderr)
 
 
+def client_window_id(pid, env):
+    """Find a managed, viewable Unibet window belonging to the launched Wine PID."""
+    if not env.get("DISPLAY"):
+        return None
+    try:
+        from Xlib import X, Xatom, display, error
+    except ImportError:
+        return None
+    connection = None
+    try:
+        connection = display.Display(env["DISPLAY"])
+        root = connection.screen().root
+        listed = root.get_full_property(connection.intern_atom("_NET_CLIENT_LIST"), Xatom.WINDOW)
+        if listed is None:
+            return None
+        owner_atom = connection.intern_atom("_NET_WM_PID")
+        for window_id in listed.value:
+            try:
+                window = connection.create_resource_object("window", int(window_id))
+                classes = window.get_wm_class() or ()
+                if EXE.lower() not in [value.lower() for value in classes]:
+                    continue
+                owner = window.get_full_property(owner_atom, Xatom.CARDINAL)
+                if (owner is not None and list(owner.value) == [pid]
+                        and window.get_attributes().map_state == X.IsViewable):
+                    return hex(window.id)
+            except error.XError:
+                # A window may have disappeared while enumerating the list.
+                continue
+    except (OSError, ValueError, error.XError, error.DisplayError, error.ConnectionClosedError):
+        pass
+    finally:
+        if connection is not None:
+            with contextlib.suppress(OSError, error.XError, error.DisplayError, error.ConnectionClosedError):
+                connection.close()
+    return None
+
+
+def request_client_activation(window_id, pid, env):
+    """Ask the window manager once to focus this launcher's newly mapped client."""
+    if not env.get("DISPLAY"):
+        return
+    try:
+        from Xlib import X, Xatom, display, error, protocol
+    except ImportError:
+        return
+    connection = None
+    try:
+        connection = display.Display(env["DISPLAY"])
+        root = connection.screen().root
+        window = connection.create_resource_object("window", int(window_id, 16))
+        # Revalidate ownership in case the window disappeared or its ID was reused.
+        owner = window.get_full_property(connection.intern_atom("_NET_WM_PID"), Xatom.CARDINAL)
+        classes = window.get_wm_class() or ()
+        if (owner is None or list(owner.value) != [pid]
+                or EXE.lower() not in [value.lower() for value in classes]
+                or window.get_attributes().map_state != X.IsViewable):
+            return
+        atom = connection.intern_atom("_NET_ACTIVE_WINDOW")
+        active = root.get_full_property(atom, Xatom.WINDOW)
+        if active is not None and list(active.value) == [window.id]:
+            return
+        # Preserve the real launch timestamp when the desktop provides one.
+        # Never invent a newer user event or force focus over the WM's policy.
+        match = re.search(r"_TIME(\d+)$", env.get("DESKTOP_STARTUP_ID", ""))
+        timestamp = int(match.group(1)) & 0xFFFFFFFF if match else X.CurrentTime
+        event = protocol.event.ClientMessage(window=window, client_type=atom,
+                                             data=(32, [1, timestamp, 0, 0, 0]))
+        root.send_event(event, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
+        connection.flush()
+    except (OSError, ValueError, error.XError, error.DisplayError, error.ConnectionClosedError):
+        # Focus is optional; a compositor refusal or a closed window never
+        # interferes with client launch or recovery.
+        pass
+    finally:
+        if connection is not None:
+            with contextlib.suppress(OSError, error.XError, error.DisplayError, error.ConnectionClosedError):
+                connection.close()
+
+
+
+def wait_for_client(process, env):
+    # The client remains in control; request foreground activation only on the
+    # initial launch, never on a later window or after a long startup.
+    if env.get("DISPLAY"):
+        deadline = time.monotonic() + 30
+        while process.poll() is None and time.monotonic() <= deadline:
+            window = client_window_id(process.pid, env)
+            if window is not None:
+                if time.monotonic() <= deadline:
+                    request_client_activation(window, process.pid, env)
+                break
+            try:
+                return process.wait(timeout=0.4)
+            except subprocess.TimeoutExpired:
+                continue
+    return process.wait()
+
+
 def client_running(root):
     prefix = os.fsencode(root / "wine-prefix")
     for process in Path("/proc").iterdir():
@@ -565,7 +664,7 @@ def main():
                 # on Python exceptions; the outer context cleans the prefix.
                 process = subprocess.Popen([str(wine), str(client), *graphics], cwd=client.parent, env=env,
                                            stdout=log, stderr=subprocess.STDOUT)
-                code = process.wait()
+                code = wait_for_client(process, env)
                 if code:
                     raise LauncherError(f"Unibet Poker s’est fermé (code {code}). Journal : {output}")
             return 0

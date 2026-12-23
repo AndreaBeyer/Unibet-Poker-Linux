@@ -4,7 +4,7 @@ Unofficial Linux launcher for the unmodified Windows client offered by [Unibet F
 
 ## Installation
 
-Download the x86-64 `.deb` from [Releases](https://github.com/AndreaBeyer/Unibet-Poker-Linux/releases/latest). Open **Unibet Poker (Linux)** from your application menu and click **Télécharger Unibet**. The launcher fetches the official Windows installer, a private Wine runtime and DXVK. No system Wine, Steam or Windows VM is required. Your Betclic installation and other Wine profiles are not used.
+Download the x86-64 `.deb` from [Releases](https://github.com/AndreaBeyer/Unibet-Poker-Linux/releases/latest). Open **Unibet Poker (Linux)** from your application menu and click **Télécharger Unibet**. The launcher fetches the official Windows installer, a private Wine runtime and DXVK. No system Wine, Steam or Windows VM is required. Your Betclic installation and other Wine profiles are not used. On launch, the launcher requests foreground activation once, respecting the desktop’s focus policy.
 
 Debian 13 (x86-64) was used for testing. The package targets recent Debian- and Ubuntu-based distributions with compatible Vulkan drivers. To try the software renderer, use `unibet-poker-linux --software`. The client and the Wine and DXVK runtimes are downloaded, not included in the package. The launcher imports the icon locally from the downloaded client; the package only ships its own generic green card icon.
 
